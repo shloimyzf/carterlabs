@@ -1,0 +1,192 @@
+rules_version = '2';
+
+// =============================================================================
+// Assumed Data Model
+// =============================================================================
+//
+// Collection: users
+// Document ID: {userId} (must match authenticated request.auth.uid)
+// Fields:
+//   - displayName: string (required, 1..100 chars) - User display name
+//   - email: string (required, 5..254 chars, valid email) - User email (PII)
+//   - createdAt: timestamp (required, == request.time on create, immutable)
+//   NOTE: Privilege fields (e.g., role, isAdmin, plan) are strictly forbidden
+//         via hasOnly() allowlisting and must be managed via Auth custom claims
+//         or server-side Admin SDK.
+//
+// Collection: orders
+// Document ID: {orderId} (auto-generated or client-supplied ID)
+// Fields:
+//   - ownerId: string (required, == request.auth.uid on create) - Order owner
+//   - itemId: string (required, 1..64 chars, ^[A-Za-z0-9_-]{1,64}$) - Catalog item identifier
+//   - quantity: int (required, 1..100) - Item count
+//   - priceCents: int (required, 100..10000000) - UNIT price in cents (must equal items/{itemId}.unitPriceCents)
+//   - status: string (required, must be 'pending' on create) - Order state
+//   - createdAt: timestamp (required, == request.time on create)
+//   NOTE: Client updates and deletes are completely disabled; fulfillment
+//         transitions (e.g., 'paid', 'shipped') must happen server-side.
+//
+// Collection: items
+// Document ID: {itemId} (server-owned catalog item ID, ^[A-Za-z0-9_-]{1,64}$)
+// Fields:
+//   - unitPriceCents: int (required, authoritative unit price in cents)
+//   NOTE: Server-owned catalog; signed-in clients may read, all client writes
+//         are denied (catalog must be managed via Admin SDK / backend).
+//
+// =============================================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // =========================================================================
+    // Helper Functions
+    // =========================================================================
+
+    // Check if the request is from an authenticated user
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Check if the authenticated user owns the path-keyed resource
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // Check if the authenticated user owns the document via its ownerId field
+    function isDocOwner() {
+      return isAuthenticated() && resource.data.ownerId == request.auth.uid;
+    }
+
+    // Validate that the document contains only the allowed fields
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    // Validate that all required fields are present
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    // Validate that immutable fields were not modified on update
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    // Validate string type and inclusive length bounds (prevents 1MB DoS payloads)
+    function validStringLength(field, minLen, maxLen) {
+      return request.resource.data[field] is string &&
+        request.resource.data[field].size() >= minLen &&
+        request.resource.data[field].size() <= maxLen;
+    }
+
+    // Validate email format with bounded length prior to regex evaluation
+    function isValidEmail(email) {
+      return email is string &&
+        email.size() >= 5 &&
+        email.size() <= 254 &&
+        email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$");
+    }
+
+    // Verify order unit priceCents matches authoritative /items/{itemId}.unitPriceCents
+    function isCatalogPrice(data) {
+      let itemPath = /databases/$(database)/documents/items/$(data.itemId);
+      return exists(itemPath) &&
+        get(itemPath).data.unitPriceCents is int &&
+        data.priceCents == get(itemPath).data.unitPriceCents;
+    }
+
+    // =========================================================================
+    // Domain Validators
+    // =========================================================================
+
+    // Validate /users/{userId} schema on both create and update
+    function isValidUser(data) {
+      return hasOnlyAllowedFields(['displayName', 'email', 'createdAt']) &&
+        hasRequiredFields(['displayName', 'email', 'createdAt']) &&
+        validStringLength('displayName', 1, 100) &&
+        isValidEmail(data.email) &&
+        data.createdAt is timestamp;
+    }
+
+    // Validate /orders/{orderId} schema on create
+    function isValidOrder(data) {
+      return hasOnlyAllowedFields([
+          'ownerId',
+          'itemId',
+          'quantity',
+          'priceCents',
+          'status',
+          'createdAt'
+        ]) &&
+        hasRequiredFields([
+          'ownerId',
+          'itemId',
+          'quantity',
+          'priceCents',
+          'status',
+          'createdAt'
+        ]) &&
+        validStringLength('ownerId', 1, 128) &&
+        validStringLength('itemId', 1, 64) &&
+        data.itemId.matches('^[A-Za-z0-9_-]{1,64}$') &&
+        data.quantity is int &&
+        data.quantity >= 1 &&
+        data.quantity <= 100 &&
+        data.priceCents is int &&
+        data.priceCents >= 100 &&
+        data.priceCents <= 10000000 &&
+        data.status is string &&
+        data.status == 'pending' &&
+        data.createdAt is timestamp &&
+        isCatalogPrice(data);
+    }
+
+    // =========================================================================
+    // Collection Rules
+    // =========================================================================
+
+    // User profiles (contains PII such as email -> strictly owner-only read)
+    match /users/{userId} {
+      allow read: if isOwner(userId);
+
+      allow create: if isOwner(userId) &&
+        isValidUser(request.resource.data) &&
+        request.resource.data.createdAt == request.time;
+
+      allow update: if isOwner(userId) &&
+        isValidUser(request.resource.data) &&
+        request.resource.data.createdAt == resource.data.createdAt &&
+        areImmutableFieldsUnchanged(['createdAt']);
+
+      // Prevent client-side deletion to avoid orphaned references and audit loss
+      allow delete: if false;
+    }
+
+    // Customer orders (append-only from client perspective; backend fulfills)
+    match /orders/{orderId} {
+      // Owner-only read; compatible with .where('ownerId', '==', uid) queries
+      allow read: if isDocOwner();
+
+      allow create: if isAuthenticated() &&
+        isValidOrder(request.resource.data) &&
+        request.resource.data.ownerId == request.auth.uid &&
+        request.resource.data.createdAt == request.time;
+
+      // Clients cannot mutate status, priceCents, ownerId, or delete orders
+      allow update, delete: if false;
+    }
+
+    // Server-owned product catalog (signed-in read only; no client writes)
+    match /items/{itemId} {
+      allow read: if isAuthenticated();
+      allow write: if false;
+    }
+
+    // =========================================================================
+    // Default Deny-All Fallback
+    // =========================================================================
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

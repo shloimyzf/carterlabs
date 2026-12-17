@@ -1,0 +1,15 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // INSECURE EXAMPLE (common in AI-generated prototypes):
+    // Any signed-in user can read or overwrite any user's profile or order,
+    // tamper with priceCents/status, or inject arbitrary fields.
+    match /users/{userId} {
+      allow read, write: if request.auth != null;
+    }
+
+    match /orders/{orderId} {
+      allow read, write: if request.auth != null;
+    }
+  }
+}
